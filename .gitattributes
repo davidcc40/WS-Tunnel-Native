@@ -1,0 +1,17 @@
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.example text eol=lf
+*.md text eol=lf
+*.service text eol=lf
+*.socket text eol=lf
+client/wsnative43 text eol=lf
+server/wnctl text eol=lf
+server/red text eol=lf
+client/bin/**/client-* binary
+
+b310/wstun binary
+panel/wstunnel text eol=lf
+*.timer text eol=lf
+dist/*.tar.gz binary
