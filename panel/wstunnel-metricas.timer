@@ -1,0 +1,11 @@
+[Unit]
+Description=Sample router traffic every 30 seconds
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=30s
+AccuracySec=1s
+Unit=wstunnel-metricas.service
+
+[Install]
+WantedBy=timers.target

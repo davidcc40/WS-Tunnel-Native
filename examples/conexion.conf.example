@@ -1,0 +1,6 @@
+DOMINIO=vpn.example.org
+HOST=vpn.example.org
+RUTA=/
+MODO=ws
+PUERTO=443
+ID=2

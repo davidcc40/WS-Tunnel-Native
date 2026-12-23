@@ -1,0 +1,55 @@
+#!/bin/bash
+set -Eeu -o pipefail
+id=$2
+[[ $id =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || exit 1
+dev=wnr$id
+state=/run/wnmulti-$id
+src=10.90.$id.2
+gw=10.90.$id.1
+rule(){
+ local t=$1 chain=$2
+ shift 2
+ iptables -w 5 -t "$t" "$mode" "$chain" -m comment --comment "wnmulti-$id" "$@"
+}
+rules(){
+ if [[ $id == 1 ]];then
+  rule filter INPUT -i "$dev" -s "$src" -p tcp -j ACCEPT
+  rule filter INPUT -i "$dev" -s "$src" -p udp -j ACCEPT
+ else
+  rule filter INPUT -i "$dev" -j DROP
+ fi
+ rule filter INPUT -i "$dev" -s "$src" -d "$gw" -p icmp --icmp-type echo-request -j ACCEPT
+ rule filter FORWARD -i "$dev" -j DROP
+ rule filter FORWARD -o "$dev" -j DROP
+ rule filter FORWARD -i "$dev" -o "$wan" -s "$src" -m conntrack --ctstate NEW,ESTABLISHED,RELATED -j ACCEPT
+ rule filter FORWARD -i "$wan" -o "$dev" -d "$src" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+ rule nat POSTROUTING -s "$src/32" -o "$wan" -j MASQUERADE
+}
+down(){
+ trap - ERR
+ set +e
+ ip link set dev "$dev" down 2>/dev/null
+ ip tuntap del dev "$dev" mode tun 2>/dev/null
+ mode=-D
+ rules
+ rm -f "$state"
+}
+if [[ $1 == down ]];then
+ [[ -s $state ]] || exit 0
+ wan=$(cat "$state")
+ down
+ exit 0
+fi
+[[ $1 == up && ! -e "$state" && ! -e /sys/class/net/$dev ]]
+wan=$(ip -4 route get 1.1.1.1|awk 'NR==1{for(i=1;i<NF;i++)if($i=="dev")print $(i+1)}')
+[[ -n "$wan" && $wan != wnr* && $wan != lo && $wan != tun* && $wan != docker* && $wan != br-* ]]
+[[ $(cat /proc/sys/net/ipv4/ip_forward) == 1 ]] || { echo 'Se requiere net.ipv4.ip_forward=1';exit 1; }
+if ip -4 route show table main match "$src/32" |grep -v '^default' | grep -q .;then echo "Conflicto de rutas para $src";exit 1;fi
+ip tuntap add dev "$dev" mode tun user wnmulti
+trap down ERR
+echo "$wan" > "$state"
+mode=-I
+rules
+ip addr add "$gw/30" dev "$dev"
+ip link set "$dev" mtu 1400 up
+trap - ERR

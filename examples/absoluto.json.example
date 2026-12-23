@@ -1,0 +1,5 @@
+{
+    "host": "vpn.example.org",
+    "port": 443,
+    "sni": "vpn.example.org"
+}

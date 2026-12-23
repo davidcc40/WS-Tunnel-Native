@@ -1,0 +1,278 @@
+#!/usr/bin/python3 -I
+import datetime as dt
+import fcntl, hashlib, json, os, re, sqlite3, subprocess, sys
+from pathlib import Path
+from contextlib import contextmanager
+
+os.umask(0o077)
+os.environ['PATH']='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+ROOT=Path('/var/lib/wstunnel-panel')
+KEYS=Path('/etc/wnmulti/keys')
+NET=Path('/sys/class/net')
+BOOT=Path('/proc/sys/kernel/random/boot_id')
+CTL='/usr/local/sbin/wnctl'
+CA=Path('/etc/ssl/certs/ca-certificates.crt')
+G,R,Z=('\033[1;32m','\033[1;31m','\033[0m') if sys.stdout.isatty() and 'NO_COLOR' not in os.environ else ('','','')
+def good(s): print(G+s+Z)
+def alert(s): print(R+s+Z)
+def ask(s): return input(G+s+Z+' ').strip()
+def require(ok,msg):
+    if not ok: raise ValueError(msg)
+def month(): return dt.datetime.now().strftime('%Y-%m')
+def oldest(m):
+    year,num=map(int,m.split('-'))
+    y,n=divmod(year*12+num-1-23,12)
+    return f'{y:04d}-{n+1:02d}'
+def init():
+    global db
+    ROOT.mkdir(mode=0o700,exist_ok=True)
+    db=sqlite3.connect(str(ROOT/'datos.sqlite'),timeout=20)
+    db.row_factory=sqlite3.Row
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS routers(uid INTEGER PRIMARY KEY,id INTEGER,name TEXT COLLATE NOCASE,token TEXT,active INTEGER,device TEXT,rx INTEGER,tx INTEGER);
+    CREATE UNIQUE INDEX IF NOT EXISTS slots ON routers(id) WHERE active=1;
+    CREATE UNIQUE INDEX IF NOT EXISTS names ON routers(name) WHERE active=1;
+    CREATE TABLE IF NOT EXISTS traffic(uid INTEGER,month TEXT,up INTEGER,down INTEGER,PRIMARY KEY(uid,month));
+    CREATE TABLE IF NOT EXISTS exports(uid INTEGER,path TEXT UNIQUE);
+    """)
+def rows(): return list(db.execute('SELECT * FROM routers WHERE active=1 ORDER BY id'))
+def key(i):
+    b=(KEYS/str(i)).read_bytes()
+    require(len(b)==32,'Invalid key for ID '+str(i))
+    return hashlib.sha256(b).hexdigest()
+def sample():
+    require(KEYS.is_dir(),'Missing Native key directory.')
+    boot=BOOT.read_text().strip()
+    m=month()
+    db.execute('DELETE FROM traffic WHERE month < ?',(oldest(m),))
+    for i in range(1,33):
+        a=db.execute('SELECT * FROM routers WHERE id=? AND active=1',(i,)).fetchone()
+        token=key(i) if (KEYS/str(i)).is_file() else None
+        if a and a['token']!=token:
+            db.execute('UPDATE routers SET active=0 WHERE uid=?',(a['uid'],))
+            a=None
+        if not token: continue
+        if not a:
+            db.execute('INSERT INTO routers(id,name,token,active) VALUES(?,?,?,1)',(i,'router-'+str(i),token))
+            a=db.execute('SELECT * FROM routers WHERE id=? AND active=1',(i,)).fetchone()
+        p=NET/('wnr'+str(i))
+        try:
+            dev=boot+':'+(p/'ifindex').read_text().strip()
+            rx,tx=[int((p/'statistics'/(v+'_bytes')).read_text()) for v in ('rx','tx')]
+        except (OSError,ValueError): continue
+        if a['device'] is None:
+            up=down=0
+        else:
+            up=rx-a['rx'] if dev==a['device'] and rx>=a['rx'] else rx
+            down=tx-a['tx'] if dev==a['device'] and tx>=a['tx'] else tx
+        if up or down:
+            db.execute('INSERT INTO traffic VALUES(?,?,?,?) ON CONFLICT(uid,month) DO UPDATE SET up=up+excluded.up,down=down+excluded.down',(a['uid'],m,up,down))
+        if (dev,rx,tx)!=(a['device'],a['rx'],a['tx']):
+            db.execute('UPDATE routers SET device=?,rx=?,tx=? WHERE uid=?',(dev,rx,tx,a['uid']))
+@contextmanager
+def locked():
+    with (ROOT/'panel.lock').open('a') as f:
+        fcntl.flock(f,fcntl.LOCK_EX)
+        with db: sample()
+        with db: yield
+def online(i):
+    p=NET/('wnr'+str(i))
+    try: return (p/'carrier').read_text().strip()=='1'
+    except OSError: return False
+def valid(s):
+    require(0<len(s)<=253 and all(re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?',v) for v in s.split('.')),'Invalid DNS name.')
+    return s
+def namecheck(name):
+    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,23}',name) and not name.isdigit() and not re.fullmatch('router-[0-9]+',name,re.I),'Use 1–24 ASCII letters, digits, hyphens or underscores. Start with a letter or digit. Numbers alone and router-N are reserved.')
+    require(not db.execute('SELECT 1 FROM routers WHERE active AND name=?',(name,)).fetchone(),'Name already taken.')
+def current(a):
+    require(any(b['uid']==a['uid'] and b['name']==a['name'] for b in rows()),'Account changed. Refresh the list.')
+def run(*args):
+    r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    require(r.returncode==0,r.stdout.strip() or 'Could not run '+args[0])
+    return r.stdout
+def profile(path,i,host):
+    conf=dict(line.split('=',1) for line in (path/'conexion.conf').read_text().splitlines() if '=' in line)
+    dom=valid(conf.get('DOMINIO',''))
+    require(conf.get('ID')==str(i) and (path/'secret').read_bytes()==(KEYS/str(i)).read_bytes(),'Profile does not match the account.')
+    host=valid(host or dom)
+    payload='GET wss://'+dom+'/ HTTP/1.1\r\nHost: '+host+'\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n'
+    data=dict(host=host,port=443,sni=dom,payload=payload)
+    (path/'absoluto.json').write_text(json.dumps(data,indent=4)+'\n')
+    (path/'conexion.conf').write_text(f'DOMINIO={dom}\nHOST={host}\nRUTA=/\nPUERTO=443\nMODO=ws\nID={i}\n')
+    cert=(path/'server.crt').read_bytes()
+    require(cert,'Empty certificate.')
+    (path/'ca-bundle.pem').write_bytes(cert.rstrip()+b'\n'+CA.read_bytes())
+    for f in path.iterdir(): f.chmod(0o600)
+PROFILE_FILES=('absoluto.json','conexion.conf','server.crt','ca-bundle.pem','secret')
+def destination(name,a):
+    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,23}',name),'Invalid name.')
+    dest=Path('/root')/('wn-router-'+name)
+    require(not dest.is_symlink(),'Destination is a symlink. Check '+str(dest))
+    if dest.exists():
+        owner=db.execute('SELECT r.uid,r.active FROM exports e JOIN routers r ON r.uid=e.uid WHERE e.path=?',(str(dest),)).fetchone()
+        require(dest.is_dir() and owner and ((a and owner['uid']==a['uid']) or (not owner['active'] and not (dest/'secret').exists())), 'Unmanaged folder or different owner. Check '+str(dest))
+        for name in PROFILE_FILES:
+            item=dest/name
+            require(not item.is_symlink() and (not item.exists() or item.is_file()),'Invalid destination '+str(item))
+        if (dest/'secret').exists():
+            require(a and hashlib.sha256((dest/'secret').read_bytes()).hexdigest()==a['token'],'Existing key belongs to another account.')
+    return dest
+def issue(name,host,a=None):
+    if host: valid(host)
+    require(CA.is_file(),'Install ca-certificates.')
+    if a: current(a); i=a['id']
+    else:
+        namecheck(name)
+        used={b['id'] for b in rows()}
+        i=next((j for j in range(2,33) if j not in used and not (NET/('wnr'+str(j))).exists()),None)
+        require(i,'No free IDs in 2–32. ID 1 is reserved for trusted networks.')
+    dest=destination(name,a)
+    out=run(CTL,'exportar' if a else 'alta',str(i))
+    sample()
+    b=next(x for x in rows() if x['id']==i)
+    if not a: db.execute('UPDATE routers SET name=? WHERE uid=?',(name,b['uid']))
+    db.commit()
+    m=re.search(r'/root/wn-router-'+str(i)+r'\.[A-Za-z0-9]+(?=\s|$)',out)
+    require(m,'Account created. Check wnctl output and export again. '+out)
+    p=Path(m.group())
+    require(not p.is_symlink() and p.is_dir(),'Invalid profile path.')
+    db.execute('INSERT INTO exports VALUES(?,?)',(b['uid'],str(p)))
+    db.commit()
+    try:
+        profile(p,i,host)
+        destination(name,b)
+        if not dest.exists():
+            p.rename(dest)
+        else:
+            dest.chmod(0o700)
+            for item in PROFILE_FILES:
+                (p/item).replace(dest/item)
+            p.rmdir()
+        db.execute('DELETE FROM exports WHERE path IN (?,?)',(str(p),str(dest)))
+        db.execute('INSERT INTO exports VALUES(?,?)',(b['uid'],str(dest)))
+        db.commit()
+    except Exception:
+        alert(f'Account {name} exists. Incomplete profile in {p}. Export again.')
+        raise
+    good(f'{name}  ·  ID {i}  ·  10.90.{i}.2/30')
+    print('Private profile for configs/',dest)
+def units(i):
+    found=set()
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            if not os.readlink(proc/'exe').split(' (deleted)')[0]=='/opt/wnmulti/server': continue
+            if not any(re.search(r'^iff:\s+wnr'+str(i)+r'\s*$',f.read_text(),re.M) for f in (proc/'fdinfo').iterdir()): continue
+            match=re.search(r'/(wnmulti@[^/\n]+\.service)$',(proc/'cgroup').read_text(),re.M)
+            if match: found.add(match.group(1))
+        except (OSError,UnicodeError): pass
+    return found
+def remove(a):
+    current(a)
+    i=a['id']
+    active=units(i)
+    require(not online(i) or active,'Cannot identify the live session safely. Disconnect the router and try again.')
+    for unit in active: run('systemctl','stop',unit)
+    sample()
+    run(CTL,'baja',str(i))
+    sample()
+    db.commit()
+    good('Account revoked. Monthly history retained.')
+    for row in db.execute('SELECT path FROM exports WHERE uid=?',(a['uid'],)):
+        p=Path(row['path'])
+        if p.parent==Path('/root') and not p.is_symlink() and p.is_dir():
+            s=p/'secret'
+            if s.is_file() and not s.is_symlink() and hashlib.sha256(s.read_bytes()).hexdigest()==a['token']: s.unlink()
+    print('Delete any external profile copies.')
+def show(live=False):
+    with locked(): accounts=rows()
+    print(' ID  NAME                      TUNNEL IP         STATUS')
+    visible=[]
+    for a in accounts:
+        i=a['id']; on=online(i)
+        if live and not on: continue
+        visible.append(a)
+        ip=f'10.90.{i}.2'
+        print(f"{i:3}  {a['name']:<24}  {ip:<16} "+(G+'ONLINE' if on else R+'OFFLINE')+Z)
+    if not visible: print('No routers online.' if live else 'No accounts.')
+    return visible
+def fmt(n):
+    for u in ['B','KiB','MiB','GiB','TiB','PiB']:
+        if n<1024: break
+        n/=1024
+    return f'{n:.2f} {u}'
+def metrics():
+    with locked():
+        m=month()
+        months=[m]+[r[0] for r in db.execute('SELECT DISTINCT month FROM traffic WHERE month>=? AND month<? ORDER BY month DESC',(oldest(m),m))]
+        history=[(k,list(db.execute('SELECT r.*,coalesce(t.up,0) u,coalesce(t.down,0) d FROM routers r LEFT JOIN traffic t ON r.uid=t.uid AND t.month=? WHERE (r.active AND ?=?) OR t.uid IS NOT NULL ORDER BY r.id,r.uid',(k,k,m)))) for k in months]
+    good('TRAFFIC  ·  Up to 24 months  ·  Newest first')
+    for k,data in history:
+        print()
+        monthly(k,data)
+    print('* Deleted account. Counters show tunnel IP traffic.')
+def monthly(m,data):
+    good('MONTHLY TRAFFIC  ·  '+m+'  ·  VPS local time')
+    print(' ID  NAME                         UPLOAD       DOWNLOAD          TOTAL')
+    u=d=0
+    for a in data:
+        x,y=a['u'],a['d'];u+=x;d+=y
+        label=a['name']+('' if a['active'] else '*')
+        print(f"{a['id']:3}  {label:<25}{fmt(x):>12}{fmt(y):>15}{fmt(x+y):>15}")
+    good(f"{'TOTAL':<30}{fmt(u):>12}{fmt(d):>15}{fmt(u+d):>15}")
+def menu(title,opts):
+    if sys.stdout.isatty(): print('\033[2J\033[H',end='')
+    good('═'*52);good('WEBSOCKET CONTROL PANEL'.center(52));good('═'*52)
+    print(title)
+    for i,o in enumerate(opts,1): (alert if o.startswith(('Exit','Remove','Back')) else good)(f'  {i}  {o}')
+    return ask('Select ›')
+def manage():
+    while True:
+        op=menu('MANAGE ACCOUNTS',['Add router','Remove router','List and rename routers','Export profile','Back'])
+        if op=='5': return
+        if op not in ('1','2','3','4'): continue
+        if op=='1': name=ask('Router name (e.g. home)');a=None
+        else:
+            accounts=show()
+            if not accounts: ask('Enter to go back');continue
+            sel=ask('Router name or ID (Enter to go back)')
+            if not sel: continue
+            a=next((x for x in accounts if x['name'].lower()==sel.lower()),None) or next((x for x in accounts if str(x['id'])==sel),None)
+            require(a,'Unknown account.')
+            name=a['name']
+        if op in ('1','4'):
+            host=ask('Entry HOST (Enter uses your server domain)')
+            with locked(): issue(name,host,a)
+        elif op=='2':
+            alert(f"Disconnect {name} (ID {a['id']}) and revoke its key. Disable B310 boot retries first.")
+            if ask('Type DELETE to confirm')=='DELETE':
+                with locked(): remove(a)
+        else:
+            new=ask('New name (Enter keeps the current name)')
+            if new:
+                with locked():
+                    current(a);namecheck(new)
+                    db.execute('UPDATE routers SET name=? WHERE uid=?',(new,a['uid']))
+                good('Name updated.')
+        ask('Enter to continue')
+def main():
+    require(os.geteuid()==0,'Run sudo wstunnel')
+    init()
+    if sys.argv[1:]==['--medir']:
+        with locked(): pass
+        return
+    require(len(sys.argv)==1,'Usage: wstunnel')
+    while True:
+        try:
+            op=menu('Native 4.3  ·  Panel 1.1',['Manage accounts','Online routers','Monthly traffic','Exit'])
+            if op=='4': return
+            if op=='1': manage();continue
+            if op=='2': show(True)
+            elif op=='3': metrics()
+            else: continue
+        except (ValueError,OSError,sqlite3.Error) as e: alert(str(e))
+        ask('Enter to go back')
+if __name__=='__main__':
+    try: main()
+    except (KeyboardInterrupt,EOFError): print()
+    except (ValueError,OSError,sqlite3.Error) as e: sys.exit(str(e))

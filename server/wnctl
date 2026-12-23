@@ -1,0 +1,42 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+[[ $EUID == 0 ]]
+cd /etc/wnmulti
+host=$(cat domain)
+id=${2:-}
+case "${1:-}" in
+ alta|exportar|baja) [[ $id =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || { echo 'ID de 1 a 32';exit 1; };;
+esac
+emit(){
+ local d
+ d=$(mktemp -d /root/wn-router-"$id".XXXXXX)
+ cp "keys/$id" "$d/secret"
+ cp server.crt "$d/"
+ printf 'DOMINIO=%s\nHOST=%s\nRUTA=/\nMODO=ws\nPUERTO=443\nID=%s\n' "$host" "$host" "$id" >"$d/conexion.conf"
+ printf '{"host":"%s","sni":"%s","port":443}\n' "$host" "$host" >"$d/absoluto.json"
+ chmod 600 "$d"/*
+ echo "Private profile for router $id in $d"
+}
+case "${1:-}" in
+ alta)
+ [[ ! -e keys/$id ]] || { echo "Already exists. Run wnctl exportar $id";exit 1; }
+ systemctl enable --now "wnred@$id.service"
+ tmp=$(mktemp keys/.new.XXXXXX)
+ openssl rand -out "$tmp" 32
+ chgrp wnmulti "$tmp"; chmod 640 "$tmp"
+ ln "$tmp" "keys/$id"
+ rm "$tmp"
+ emit;;
+ exportar) [[ -s keys/$id ]] && emit;;
+ baja)
+ [[ -f keys/$id ]]
+ rm "keys/$id"
+ systemctl disable --now "wnred@$id.service"
+ echo "Removed key $id. Remove exported copies too.";;
+ estado)
+ systemctl list-units --all 'wnmulti*' 'wnred@*' --no-pager
+ ip -br addr show | grep '^wnr' || :;;
+ prueba) python3 /opt/wnmulti/preflight.py /opt/wnmulti/server /etc/wnmulti "$host";;
+ *) echo 'wnctl alta|exportar|baja ID o wnctl estado|prueba';exit 1;;
+esac

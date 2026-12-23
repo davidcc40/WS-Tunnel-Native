@@ -1,0 +1,13 @@
+[Unit]
+Description=Record monthly WS Native IP traffic
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wstunnel --medir
+UMask=0077
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wstunnel-panel
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes

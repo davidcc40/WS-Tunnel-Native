@@ -1,0 +1,9 @@
+[Unit]
+Description=WS Native multi local TLS
+[Socket]
+ListenStream=127.0.0.1:18443
+Accept=yes
+MaxConnections=80
+NoDelay=true
+[Install]
+WantedBy=sockets.target

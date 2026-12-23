@@ -1,0 +1,16 @@
+# Dedicated example. See docs/SERVER.md before sharing port 443.
+global
+    maxconn 512
+defaults
+    mode tcp
+    timeout connect 5s
+    timeout client 2h
+    timeout server 2h
+frontend tls_native
+    bind 0.0.0.0:443
+    tcp-request inspect-delay 5s
+    tcp-request content accept if { req.ssl_hello_type 1 }
+    use_backend ws_native if { req.ssl_sni -i vpn.example.org }
+backend ws_native
+    mode tcp
+    server native 127.0.0.1:18443

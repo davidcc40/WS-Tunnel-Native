@@ -1,0 +1,16 @@
+[Unit]
+Description=WS Native router %i
+[Service]
+User=wnmulti
+Group=wnmulti
+WorkingDirectory=/etc/wnmulti
+ExecStart=/opt/wnmulti/server
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+LimitCORE=0

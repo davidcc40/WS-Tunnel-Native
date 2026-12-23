@@ -1,0 +1,11 @@
+[Unit]
+Description=Interface WS Native %i
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/wnmulti/red up %i
+ExecStop=/opt/wnmulti/red down %i
+[Install]
+WantedBy=multi-user.target
